@@ -290,7 +290,7 @@ select:focus { border-color:var(--orange); }
         <input type="password" id="login-password" placeholder="Your password" />
         <div class="field-hint error" id="login-error"></div>
       </div>
-      <button class="btn-primary" onclick="signIn()">Sign in</button>
+      <button class="btn-primary" id="signin-btn" onclick="signIn()">Sign in</button>
       <div style="text-align:center;margin-top:1rem">
         <button onclick="forgotPassword()" style="background:none;border:none;color:var(--mist);font-size:12px;cursor:pointer;text-decoration:underline">Forgot password?</button>
       </div>
@@ -835,12 +835,46 @@ async function forgotPassword() {
   }
 }
 
+function isNetworkError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err);
+  return err.name === 'AuthRetryableFetchError' || err.status === 0 ||
+    /failed to fetch|networkerror|load failed|network request failed/i.test(msg);
+}
+
 async function signIn() {
   const email = document.getElementById('login-email').value.trim();
   const password = document.getElementById('login-password').value;
-  document.getElementById('login-error').textContent = '';
-  const { error } = await sb.auth.signInWithPassword({ email, password });
-  if (error) document.getElementById('login-error').textContent = error.message;
+  const errEl = document.getElementById('login-error');
+  const btn = document.getElementById('signin-btn');
+  errEl.textContent = '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Signing in...'; }
+  try {
+    // Retry network failures (e.g. a sleeping database waking up) before giving up
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let error = null;
+      try {
+        ({ error } = await sb.auth.signInWithPassword({ email, password }));
+      } catch (e) {
+        error = e;
+      }
+      if (!error) return; // success — onAuthStateChange takes it from here
+      if (isNetworkError(error)) {
+        console.warn('[VAMIQ] sign-in network failure, attempt', attempt + 1, error.message);
+        if (attempt < 2) {
+          errEl.textContent = "Can't reach the server yet — retrying...";
+          await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+          continue;
+        }
+        errEl.textContent = "Can't reach VAMIQ's server. Check your connection and try again in a minute.";
+        return;
+      }
+      errEl.textContent = error.message; // wrong password etc.
+      return;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Sign in'; }
+  }
 }
 
 function checkResetPassword(pw) {
@@ -1645,35 +1679,73 @@ function show(id, btn) {
 // Save refreshed Wahoo tokens to Supabase and update in-memory profile
 async function saveWahooTokens(newAccessToken, newRefreshToken) {
   if (!currentUser || !newAccessToken) return;
+  // In-memory first, so the very next request already uses the new tokens
   userProfile.wahoo_access_token = newAccessToken;
   if (newRefreshToken) userProfile.wahoo_refresh_token = newRefreshToken;
   console.log('[VAMIQ] Saving refreshed Wahoo tokens to Supabase');
-  try {
-    let authToken = SUPABASE_KEY;
+  // Wahoo refresh tokens are single-use, so losing the new one means a forced reconnect.
+  // Check the save really worked and retry before giving up.
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const { data: { session } } = await sb.auth.getSession();
-      if (session?.access_token) authToken = session.access_token;
-    } catch(e) {}
-    await fetch(
-      'https://cjonjfzpqtjpvrabjkla.supabase.co/rest/v1/profiles?id=eq.' + currentUser.id,
-      {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': SUPABASE_KEY,
-          'Authorization': 'Bearer ' + authToken,
-          'Prefer': 'return=minimal'
-        },
-        body: JSON.stringify({
-          wahoo_access_token: newAccessToken,
-          wahoo_refresh_token: newRefreshToken || userProfile.wahoo_refresh_token,
-          updated_at: new Date().toISOString()
-        })
-      }
-    );
-  } catch(e) {
-    console.warn('[VAMIQ] Could not save refreshed tokens:', e.message);
+      let authToken = SUPABASE_KEY;
+      try {
+        const { data: { session } } = await sb.auth.getSession();
+        if (session?.access_token) authToken = session.access_token;
+      } catch(e) {}
+      const r = await fetch(
+        'https://cjonjfzpqtjpvrabjkla.supabase.co/rest/v1/profiles?id=eq.' + currentUser.id,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'apikey': SUPABASE_KEY,
+            'Authorization': 'Bearer ' + authToken,
+            'Prefer': 'return=minimal'
+          },
+          body: JSON.stringify({
+            wahoo_access_token: newAccessToken,
+            wahoo_refresh_token: newRefreshToken || userProfile.wahoo_refresh_token,
+            updated_at: new Date().toISOString()
+          })
+        }
+      );
+      if (r.ok) return;
+      console.warn('[VAMIQ] Token save HTTP', r.status, 'attempt', attempt + 1);
+    } catch(e) {
+      console.warn('[VAMIQ] Could not save refreshed tokens (attempt ' + (attempt + 1) + '):', e.message);
+    }
+    await new Promise(res => setTimeout(res, 1000 * (attempt + 1)));
   }
+  console.error('[VAMIQ] Refreshed Wahoo tokens were NOT saved — reconnect may be needed next session');
+}
+
+// All /api/wahoo calls go through one queue, so two requests can never try to refresh
+// the same (single-use) refresh token at once, and each call uses the latest saved tokens.
+let _wahooQueue = Promise.resolve();
+function wahooApi(extra) {
+  const run = async () => {
+    const params = new URLSearchParams({
+      access_token: userProfile.wahoo_access_token,
+      refresh_token: userProfile.wahoo_refresh_token || '',
+      ...(extra || {})
+    });
+    const r = await fetch('/api/wahoo?' + params);
+    const data = await r.json();
+    if (data.new_access_token) {
+      console.log('[VAMIQ] Wahoo token refreshed — saving');
+      await saveWahooTokens(data.new_access_token, data.new_refresh_token);
+    }
+    return data;
+  };
+  const p = _wahooQueue.then(run, run);
+  _wahooQueue = p.catch(() => {});
+  return p;
+}
+
+function isWahooAuthError(data) {
+  const text = String(data?.error || '') + ' ' + String(data?.error_description || '') + ' ' + JSON.stringify(data?.errors || '');
+  return data?.error === 'token_expired' || data?.error === 'refresh_failed' ||
+    /invalid.{0,20}token|token.{0,20}(expired|invalid)|unauthori[sz]ed|invalid_grant/i.test(text);
 }
 
 async function syncWahoo() {
@@ -1682,23 +1754,12 @@ async function syncWahoo() {
   btn.textContent = '↻ Syncing...';
   btn.disabled = true;
   try {
-    const params = new URLSearchParams({
-      access_token: userProfile.wahoo_access_token,
-      refresh_token: userProfile.wahoo_refresh_token || ''
-    });
-    const r = await fetch('/api/wahoo?' + params);
-    const data = await r.json();
-
-    // If the server refreshed the token, save new tokens immediately
-    if (data.new_access_token) {
-      console.log('[VAMIQ] Token was refreshed automatically — saving new tokens');
-      await saveWahooTokens(data.new_access_token, data.new_refresh_token);
-    }
+    const data = await wahooApi({});
 
     if (data.errors || data.error) {
-      // token_expired means refresh failed — user must reconnect
-      if (data.error === 'token_expired' || data.error === 'refresh_failed') {
-        showSyncError('Wahoo session expired. Please reconnect Wahoo in the Profile tab.');
+      // Dead/expired token that couldn't be refreshed — user must reconnect
+      if (isWahooAuthError(data)) {
+        showSyncError('Wahoo needs to be reconnected.', true);
       } else {
         showSyncError('Wahoo error: ' + (data.error_description || data.error || JSON.stringify(data.errors)));
       }
@@ -1736,26 +1797,12 @@ async function fetchWahooZones() {
   if (!userProfile?.wahoo_access_token) return;
   try {
     // Fetch power zones
-    const pParams = new URLSearchParams({
-      access_token: userProfile.wahoo_access_token,
-      refresh_token: userProfile.wahoo_refresh_token || '',
-      mode: 'power_zones'
-    });
-    const pRes = await fetch('/api/wahoo?' + pParams);
-    const pData = await pRes.json();
+    const pData = await wahooApi({ mode: 'power_zones' });
     console.log('[VAMIQ] Wahoo power zones:', JSON.stringify(pData).substring(0, 300));
-    if (pData.new_access_token) await saveWahooTokens(pData.new_access_token, pData.new_refresh_token);
 
     // Fetch user profile for max HR
-    const uParams = new URLSearchParams({
-      access_token: userProfile.wahoo_access_token,
-      refresh_token: userProfile.wahoo_refresh_token || '',
-      mode: 'user'
-    });
-    const uRes = await fetch('/api/wahoo?' + uParams);
-    const uData = await uRes.json();
+    const uData = await wahooApi({ mode: 'user' });
     console.log('[VAMIQ] Wahoo user profile:', JSON.stringify(uData).substring(0, 300));
-    if (uData.new_access_token) await saveWahooTokens(uData.new_access_token, uData.new_refresh_token);
 
     // Log full raw responses so we can verify field names
     console.log('[VAMIQ] RAW power_zones response:', JSON.stringify(pData));
@@ -2055,20 +2102,8 @@ async function openWahooRide(id) {
   console.log('[VAMIQ] ride.file:', ride.file, 's.file:', s.file, 'fitUrl so far:', fitUrl);
   if (!fitUrl) {
     try {
-      const detailParams = new URLSearchParams({
-        access_token: userProfile.wahoo_access_token,
-        refresh_token: userProfile.wahoo_refresh_token || '',
-        mode: 'workout',
-        workout_id: id
-      });
-      const detailRes = await fetch('/api/wahoo?' + detailParams);
-      const detail = await detailRes.json();
+      const detail = await wahooApi({ mode: 'workout', workout_id: id });
       console.log('[VAMIQ] workout detail:', JSON.stringify(detail).substring(0, 500));
-      // Save refreshed tokens if the detail fetch triggered a token refresh
-      if (detail.new_access_token) {
-        console.log('[VAMIQ] Token refreshed during ride detail fetch — saving');
-        await saveWahooTokens(detail.new_access_token, detail.new_refresh_token);
-      }
       fitUrl = detail.file?.url;
       console.log('[VAMIQ] fitUrl from detail:', fitUrl);
     } catch(e) { console.error('[VAMIQ] detail fetch error:', e); }
@@ -2368,7 +2403,7 @@ async function syncStrava() {
   }
 }
 
-function showSyncError(msg) {
+function showSyncError(msg, withWahooReconnect) {
   let el = document.getElementById('sync-error');
   if (!el) {
     el = document.createElement('div');
@@ -2378,6 +2413,13 @@ function showSyncError(msg) {
     nav.parentNode.insertBefore(el, nav.nextSibling);
   }
   el.textContent = '⚠️ ' + msg;
+  if (withWahooReconnect) {
+    const b = document.createElement('button');
+    b.textContent = 'Reconnect Wahoo';
+    b.onclick = connectWahoo;
+    b.style.cssText = 'margin-left:10px;background:var(--orange);color:#fff;border:none;border-radius:6px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer';
+    el.appendChild(b);
+  }
   el.style.display = 'block';
 }
 
