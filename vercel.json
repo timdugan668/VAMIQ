@@ -6,5 +6,8 @@
   },
   "rewrites": [
     { "source": "/invite", "destination": "/invite.html" }
+  ],
+  "crons": [
+    { "path": "/api/keepalive", "schedule": "0 20 * * *" }
   ]
 }
