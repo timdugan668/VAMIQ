@@ -4,8 +4,19 @@ export default async function handler(req, res) {
   const { fit_url } = req.query;
   if (!fit_url) return res.status(400).json({ error: 'Missing fit_url' });
 
+  // Only fetch FIT files from Wahoo's own domain (stops this endpoint being used to fetch arbitrary URLs)
+  let target;
   try {
-    const fitRes = await fetch(decodeURIComponent(fit_url));
+    target = new URL(decodeURIComponent(fit_url));
+  } catch (e) {
+    return res.status(400).json({ error: 'Invalid fit_url' });
+  }
+  if (target.protocol !== 'https:' || !(target.hostname === 'wahooligan.com' || target.hostname.endsWith('.wahooligan.com'))) {
+    return res.status(400).json({ error: 'fit_url must be a Wahoo URL' });
+  }
+
+  try {
+    const fitRes = await fetch(target.toString());
     if (!fitRes.ok) return res.status(fitRes.status).json({ error: 'FIT fetch failed: ' + fitRes.status });
     const buffer = await fitRes.arrayBuffer();
     const bytes = new Uint8Array(buffer);
